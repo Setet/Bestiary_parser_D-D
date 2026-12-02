@@ -33,6 +33,8 @@ ABILITY_TITLE_MAP = {
     "интеллект": "ИНТ", "мудрость": "МДР", "харизма": "ХАР",
 }
 
+EMPHASIS_TAGS = ("strong", "b", "em", "i")
+
 
 def strip_question_marks(text: str) -> str:
     if not text:
@@ -45,6 +47,118 @@ def strip_question_marks(text: str) -> str:
     return t
 
 
+def _next_sibling_starts_with_letter(el) -> str | None:
+    """
+    Если следующий sibling (текстовый узел) начинается с буквы/цифры,
+    вернуть первый непробельный символ. Иначе None.
+    """
+    nxt = el.next_sibling
+    # пропускаем пустые текстовые узлы
+    while isinstance(nxt, NavigableString) and not nxt.strip():
+        nxt = nxt.next_sibling
+    if isinstance(nxt, NavigableString):
+        s = nxt.lstrip()
+        if s and s[0].isalnum():
+            return s[0]
+    return None
+
+
+def inline_nodes_to_md(node, in_emphasis: bool = False) -> str:
+    """
+    Вариант А: любое выделение (strong/b, em/i, их комбинации) → ***...***.
+    Маркеры ставятся ТОЛЬКО на самом внешнем теге выделения.
+
+    Правка 1: если выделение заканчивается на букву/цифру, а следующий
+    текстовый узел начинается с буквы/цифры — последний символ выносится
+    за пределы ***, чтобы не разрезать слово (***Б***онусным → *** ***Бонусным).
+
+    Правка 2: постобработка (fix_md_spacing) УБРАНА — пробел после ***
+    больше не вставляется автоматически, чтобы не появлялись артефакты.
+    """
+    out = ""
+    for ch in node.children:
+        if isinstance(ch, NavigableString):
+            out += str(ch).replace("\u00a0", " ")
+            continue
+        if not isinstance(ch, Tag):
+            continue
+
+        tag = ch.name
+        inner = inline_nodes_to_md(ch, in_emphasis=(in_emphasis or tag in EMPHASIS_TAGS))
+
+        if tag == "br":
+            out += "\n"
+
+        elif tag in EMPHASIS_TAGS:
+            if in_emphasis:
+                # уже внутри выделения — маркеры не добавляем
+                out += inner
+            else:
+                inner_clean = re.sub(r"\n+", " ", inner).strip()
+                # Правка 1: вынос последней буквы, если слово разрезано
+                nxt_char = _next_sibling_starts_with_letter(ch)
+                if (inner_clean
+                        and inner_clean[-1].isalnum()
+                        and nxt_char is not None):
+                    last_char = inner_clean[-1]
+                    inner_clean = inner_clean[:-1].rstrip()
+                    out += "***" + inner_clean + "*** " + last_char
+                else:
+                    out += "***" + inner_clean + "*** "
+
+        elif tag == "a":
+            href = ch.get("href", "") or ""
+            label = inner.strip()
+            if href and re.match(r"^https?:", href) and label:
+                out += f"[{label}]({href})"
+            else:
+                out += label
+
+        else:
+            out += inner
+    return out
+
+
+def block_node_to_md(node) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, NavigableString):
+        t = str(node).replace("\u00a0", " ")
+        return t if t.strip() else ""
+    if not isinstance(node, Tag):
+        return ""
+    tag = node.name
+    if tag == "p":
+        inner = inline_nodes_to_md(node)
+        return inner if inner.strip() else ""
+    if tag in ("ul", "ol"):
+        items = []
+        for li in node.find_all("li", recursive=False):
+            t = re.sub(r"\n+", " ", inline_nodes_to_md(li)).strip()
+            if t:
+                items.append(("1. " if tag == "ol" else "- ") + t)
+        return "\n".join(items)
+    if tag in ("div", "section", "article", "blockquote"):
+        return block_to_md(node)
+    if tag == "hr":
+        return "---"
+    if tag in ("h2", "h3", "h4", "h5", "h6"):
+        t = inline_nodes_to_md(node).strip()
+        return f"\n***{t}***\n" if t else ""
+    return inline_nodes_to_md(node)
+
+
+def block_to_md(container) -> str:
+    if container is None:
+        return ""
+    parts = []
+    for node in container.children:
+        s = block_node_to_md(node)
+        if s and s.strip():
+            parts.append(s.strip())
+    return "\n\n".join(parts)
+
+
 def extract_name_original_source(clone: Tag) -> tuple[str, str, str]:
     ru_name = ""
     en_name = ""
@@ -52,28 +166,13 @@ def extract_name_original_source(clone: Tag) -> tuple[str, str, str]:
 
     name_el = clone.select_one(".card-title, .name, h1, h2")
     if name_el:
-        ru_name = inline_text(name_el)
-
-    for sel in [".card-title__en", ".card-title-en", ".name-en",
-                ".card-subtitle", ".subtitle"]:
-        el = clone.select_one(sel)
-        if el:
-            txt = inline_text(el)
-            if txt and re.search(r"[A-Za-z]", txt):
-                en_name = txt
-                break
-
-    if not en_name and name_el:
-        m = re.search(r"\(([^)]*[A-Za-z][^)]*)\)", name_el.get_text())
+        raw = inline_text(name_el)
+        m = re.match(r"^([^\[]+)", raw)
+        if m:
+            ru_name = m.group(1).strip()
+        m = re.search(r"\[([^\]]+)\]", raw)
         if m:
             en_name = m.group(1).strip()
-
-    if not en_name:
-        header = clone.select_one(".card-header, .card__header, header")
-        if header:
-            m = re.search(r"\(([^)]*[A-Za-z][^)]*)\)", header.get_text())
-            if m:
-                en_name = m.group(1).strip()
 
     for sel in [".card-source", ".source", ".book-abbr",
                 ".card__source", "[class*='source']"]:
@@ -84,28 +183,14 @@ def extract_name_original_source(clone: Tag) -> tuple[str, str, str]:
             if 2 <= len(abbr) <= 6:
                 source = abbr
                 break
-    if not source:
-        header = clone.select_one(".card-header, .card__header, header")
-        if header:
-            m = re.search(r"[([]([A-Z]{2,5}\d?)[)\]]", header.get_text())
-            if m:
-                source = m.group(1)
+    if not source and name_el:
+        raw = inline_text(name_el)
+        m = re.search(r"\]\s*([A-Z]{2,6}\d?)\b", raw)
+        if m:
+            source = m.group(1)
 
-    # --- чистим ru_name ---
-    ru_name = strip_question_marks(ru_name)
-    ru_name = re.sub(r"\s*\[[^\]]*\]\s*", " ", ru_name).strip()
-    ru_name = re.sub(r"\s*\([^)]*\)\s*", " ", ru_name).strip()
-    if source:
-        ru_name = re.sub(rf"\s*{re.escape(source)}\s*$", "", ru_name).strip()
-    ru_name = re.sub(r"\s+[A-Z]{2,6}\d?\s*$", "", ru_name).strip()
-
-    # --- чистим en_name ---
-    en_name = strip_question_marks(en_name)
-    en_name = re.sub(r"\s*\[[^\]]*\]\s*", " ", en_name).strip()
-    en_name = re.sub(r"\s*\([^)]*\)\s*", " ", en_name).strip()
-    if source:
-        en_name = re.sub(rf"\s*{re.escape(source)}\s*$", "", en_name).strip()
-
+    ru_name = strip_question_marks(ru_name).strip()
+    en_name = strip_question_marks(en_name).strip()
     source = strip_question_marks(source).strip()
 
     return ru_name, en_name, source
@@ -174,80 +259,6 @@ def inline_text(el) -> str:
     if el is None:
         return ""
     return re.sub(r"\n+", " ", md_escape(el.get_text()))
-
-
-def inline_nodes_to_md(node) -> str:
-    out = ""
-    for ch in node.children:
-        if isinstance(ch, NavigableString):
-            out += str(ch).replace("\u00a0", " ")
-            continue
-        if not isinstance(ch, Tag):
-            continue
-        tag = ch.name
-        inner = inline_nodes_to_md(ch)
-        if tag == "br":
-            out += "\n"
-        elif tag in ("strong", "b"):
-            out += "**" + re.sub(r"\n+", " ", inner).strip() + "**"
-        elif tag in ("em", "i"):
-            out += "_" + re.sub(r"\n+", " ", inner).strip() + "_"
-        elif tag == "a":
-            href = ch.get("href", "") or ""
-            label = inner.strip()
-            if href and re.match(r"^https?:", href) and label:
-                out += f"[{label}]({href})"
-            else:
-                out += label
-        else:
-            out += inner
-
-    # Пробел после **, если дальше идёт буква/цифра/(
-    out = re.sub(r"(\*\*)(?=[^\s\*_.,;:!?)\]])", r"\1 ", out)
-    # Убираем лишние пробелы перед знаками препинания
-    out = re.sub(r"\s+([.,;:!?])", r"\1", out)
-    out = re.sub(r"[ \t]{2,}", " ", out)
-    return out
-
-
-def block_node_to_md(node) -> str:
-    if node is None:
-        return ""
-    if isinstance(node, NavigableString):
-        t = str(node).replace("\u00a0", " ")
-        return t if t.strip() else ""
-    if not isinstance(node, Tag):
-        return ""
-    tag = node.name
-    if tag == "p":
-        inner = inline_nodes_to_md(node)
-        return inner if inner.strip() else ""
-    if tag in ("ul", "ol"):
-        items = []
-        for li in node.find_all("li", recursive=False):
-            t = re.sub(r"\n+", " ", inline_nodes_to_md(li)).strip()
-            if t:
-                items.append(("1. " if tag == "ol" else "- ") + t)
-        return "\n".join(items)
-    if tag in ("div", "section", "article", "blockquote"):
-        return block_to_md(node)
-    if tag == "hr":
-        return "---"
-    if tag in ("h2", "h3", "h4", "h5", "h6"):
-        t = inline_nodes_to_md(node).strip()
-        return f"\n**{t}**\n" if t else ""
-    return inline_nodes_to_md(node)
-
-
-def block_to_md(container) -> str:
-    if container is None:
-        return ""
-    parts = []
-    for node in container.children:
-        s = block_node_to_md(node)
-        if s and s.strip():
-            parts.append(s.strip())
-    return "\n\n".join(parts)
 
 
 def parse_statblock(clone: Tag) -> dict:
@@ -391,11 +402,11 @@ def html_to_markdown(node: Tag) -> str:
     lines.append("")
 
     if sb["kd"]:
-        lines.append(f"- **Класс Доспеха** {sb['kd']}")
+        lines.append(f"- ***Класс Доспеха*** {sb['kd']}")
     if sb["hp"]:
-        lines.append(f"- **Хиты** {sb['hp']}")
+        lines.append(f"- ***Хиты*** {sb['hp']}")
     if sb["speed"]:
-        lines.append(f"- **Скорость** {sb['speed']}")
+        lines.append(f"- ***Скорость*** {sb['speed']}")
     if sb["kd"] or sb["hp"] or sb["speed"]:
         lines.append("")
 
@@ -406,9 +417,9 @@ def html_to_markdown(node: Tag) -> str:
 
     for p in sb["params"]:
         if p["value"]:
-            lines.append(f"- **{p['label']}** {p['value']}")
+            lines.append(f"- ***{p['label']}*** {p['value']}")
         else:
-            lines.append(f"- **{p['label']}**")
+            lines.append(f"- ***{p['label']}***")
     if sb["params"]:
         lines.append("")
 
@@ -424,6 +435,7 @@ def html_to_markdown(node: Tag) -> str:
             and not sb["abilities"] and not sb["sections"]):
         md = block_to_md(clone).strip()
         md = strip_question_marks(md)
+
     return md + "\n"
 
 
@@ -529,8 +541,8 @@ def main():
             with open(filename, "w", encoding="utf-8") as out:
                 out.write(md)
 
-            if ("**Класс Доспеха**" not in md and "**Хиты**" not in md
-                    and "**Скорость**" not in md):
+            if ("***Класс Доспеха***" not in md and "***Хиты***" not in md
+                    and "***Скорость***" not in md):
                 warnings.append(filename)
         except Exception as e:
             errors.append((url, str(e)))
