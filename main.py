@@ -12,14 +12,11 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from tqdm import tqdm
 
-# ============================================================
-# НАСТРОЙКИ
-# ============================================================
 BESTIARY_URL = "https://dnd.su/bestiary/"
 OUTPUT_DIR = "monsters_md"
-DELAY = 0.5  # пауза между запросами к страницам монстров
+DELAY = 0.5
 DELETE_DIR_AFTER_ZIP = False
-PARSER = "html.parser"  # или "lxml", если установлен
+PARSER = "html.parser"
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -30,9 +27,6 @@ HEADERS = {
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
 
-# ============================================================
-# КОНСТАНТЫ ХАРАКТЕРИСТИК
-# ============================================================
 ABILITY_ORDER = ["СИЛ", "ЛОВ", "ТЕЛ", "ИНТ", "МДР", "ХАР"]
 ABILITY_TITLE_MAP = {
     "сила": "СИЛ", "ловкость": "ЛОВ", "телосложение": "ТЕЛ",
@@ -40,50 +34,83 @@ ABILITY_TITLE_MAP = {
 }
 
 
-# ============================================================
-# СБОР ССЫЛОК С ПОМОЩЬЮ SELENIUM
-# ============================================================
-def collect_bestiary_links():
-    """
-    Открывает страницу бестиария в реальном браузере,
-    ждёт загрузки карточек и собирает все ссылки на монстров.
-    """
-    print("Запуск браузера для сбора ссылок с бестиария...")
-    options = webdriver.ChromeOptions()
-    options.add_argument("--headless")  # без окна
-    options.add_argument("--disable-gpu")
-    options.add_argument("--no-sandbox")
-    options.add_argument(f"user-agent={HEADERS['User-Agent']}")
-
-    driver = webdriver.Chrome(options=options)
-    links = []
-    try:
-        driver.get(BESTIARY_URL)
-        # Ждём, пока появятся карточки монстров.
-        # Селектор .card-wrapper взят из вашего HTML-парсера,
-        # на dnd.su он используется для карточек.
-        WebDriverWait(driver, 20).until(
-            EC.presence_of_element_located((By.CSS_SELECTOR, ".card-wrapper"))
-        )
-        # Даём немного времени на подгрузку всех карточек (если есть lazy-load)
-        time.sleep(3)
-
-        # Собираем все ссылки
-        elements = driver.find_elements(By.CSS_SELECTOR, ".card-wrapper a[href*='/bestiary/']")
-        for el in elements:
-            href = el.get_attribute("href")
-            if href and href not in links:
-                links.append(href)
-    finally:
-        driver.quit()
-
-    print(f"Собрано ссылок: {len(links)}")
-    return links
+def strip_question_marks(text: str) -> str:
+    if not text:
+        return text
+    t = text
+    t = re.sub(r"(?<=[\d+−\-])\?", "", t)
+    t = re.sub(r"\?(?=\s*[,.;:]|\s*$)", "", t)
+    t = re.sub(r"(?<=\s)\?(?=\s)", "", t)
+    t = re.sub(r"[ \t]{2,}", " ", t)
+    return t
 
 
-# ============================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ (без изменений)
-# ============================================================
+def extract_name_original_source(clone: Tag) -> tuple[str, str, str]:
+    ru_name = ""
+    en_name = ""
+    source = ""
+
+    name_el = clone.select_one(".card-title, .name, h1, h2")
+    if name_el:
+        ru_name = inline_text(name_el)
+
+    for sel in [".card-title__en", ".card-title-en", ".name-en",
+                ".card-subtitle", ".subtitle"]:
+        el = clone.select_one(sel)
+        if el:
+            txt = inline_text(el)
+            if txt and re.search(r"[A-Za-z]", txt):
+                en_name = txt
+                break
+
+    if not en_name and name_el:
+        m = re.search(r"\(([^)]*[A-Za-z][^)]*)\)", name_el.get_text())
+        if m:
+            en_name = m.group(1).strip()
+
+    if not en_name:
+        header = clone.select_one(".card-header, .card__header, header")
+        if header:
+            m = re.search(r"\(([^)]*[A-Za-z][^)]*)\)", header.get_text())
+            if m:
+                en_name = m.group(1).strip()
+
+    for sel in [".card-source", ".source", ".book-abbr",
+                ".card__source", "[class*='source']"]:
+        el = clone.select_one(sel)
+        if el:
+            txt = inline_text(el)
+            abbr = re.sub(r"[^A-Za-z0-9]", "", txt)
+            if 2 <= len(abbr) <= 6:
+                source = abbr
+                break
+    if not source:
+        header = clone.select_one(".card-header, .card__header, header")
+        if header:
+            m = re.search(r"[([]([A-Z]{2,5}\d?)[)\]]", header.get_text())
+            if m:
+                source = m.group(1)
+
+    # --- чистим ru_name ---
+    ru_name = strip_question_marks(ru_name)
+    ru_name = re.sub(r"\s*\[[^\]]*\]\s*", " ", ru_name).strip()
+    ru_name = re.sub(r"\s*\([^)]*\)\s*", " ", ru_name).strip()
+    if source:
+        ru_name = re.sub(rf"\s*{re.escape(source)}\s*$", "", ru_name).strip()
+    ru_name = re.sub(r"\s+[A-Z]{2,6}\d?\s*$", "", ru_name).strip()
+
+    # --- чистим en_name ---
+    en_name = strip_question_marks(en_name)
+    en_name = re.sub(r"\s*\[[^\]]*\]\s*", " ", en_name).strip()
+    en_name = re.sub(r"\s*\([^)]*\)\s*", " ", en_name).strip()
+    if source:
+        en_name = re.sub(rf"\s*{re.escape(source)}\s*$", "", en_name).strip()
+
+    source = strip_question_marks(source).strip()
+
+    return ru_name, en_name, source
+
+
 def unwrap_all(soup, selectors):
     for sel in selectors:
         try:
@@ -108,21 +135,30 @@ def clean_soup(node: Tag) -> Tag:
                      "button", "nav", "footer", "header", "aside"]:
         for t in clone.find_all(tag_name):
             t.decompose()
-    decompose_all(clone, [".card-menu", ".card__footer",
-                          'a[href^="javascript:"]', "a[onclick]"])
-    unwrap_all(clone, [".skill-bonus-roll", ".rolled-hits", ".tooltip",
-                       ".tooltipstered", ".no-decor", ".icon-dice",
-                       ".svg", "sup", "[tooltip-for]"])
+
+    decompose_all(clone, [
+        ".card-menu", ".card__footer",
+        'a[href^="javascript:"]', "a[onclick]",
+        "sup", "[tooltip-for]",
+    ])
+
+    unwrap_all(clone, [
+        ".skill-bonus-roll", ".rolled-hits", ".tooltip",
+        ".tooltipstered", ".no-decor", ".icon-dice", ".svg",
+    ])
+
     for el in reversed(clone.find_all(["p", "div", "span", "li"])):
         if el.find(["img", "table", "ul", "ol", "hr"]):
             continue
         if not el.get_text(strip=True):
             el.decompose()
+
     for br in clone.find_all("br"):
         prev = br.previous_sibling
         if prev is None or (isinstance(prev, Tag) and prev.name == "br") or \
                 (isinstance(prev, NavigableString) and not prev.strip()):
             br.decompose()
+
     return clone
 
 
@@ -165,6 +201,12 @@ def inline_nodes_to_md(node) -> str:
                 out += label
         else:
             out += inner
+
+    # Пробел после **, если дальше идёт буква/цифра/(
+    out = re.sub(r"(\*\*)(?=[^\s\*_.,;:!?)\]])", r"\1 ", out)
+    # Убираем лишние пробелы перед знаками препинания
+    out = re.sub(r"\s+([.,;:!?])", r"\1", out)
+    out = re.sub(r"[ \t]{2,}", " ", out)
     return out
 
 
@@ -216,13 +258,20 @@ def parse_statblock(clone: Tag) -> dict:
     ul = clone.find("ul", class_="params")
     if not ul:
         return result
+
     pending_label = None
+
     for li in ul.find_all("li", recursive=False):
         classes = li.get("class", []) or []
+
         if "size-type-alignment" in classes:
-            result["creatureType"] = re.sub(r"\s*\?\s*$", "", inline_text(li)).strip()
+            result["creatureType"] = re.sub(
+                r"\s*\?\s*$", "",
+                strip_question_marks(inline_text(li))
+            ).strip()
             pending_label = None
             continue
+
         if "abilities" in classes:
             for st in li.select(".stat, [title]"):
                 title = (st.get("title") or "").lower().strip()
@@ -241,11 +290,14 @@ def parse_statblock(clone: Tag) -> dict:
                     result["abilities"][code] = {"value": value, "mod": mod}
             pending_label = None
             continue
+
         if "subsection" in classes:
             h = li.select_one(".subsection-title, h2, h3, h4")
             title = inline_text(h) if h else ""
             div = li.find("div", recursive=False)
             content = block_to_md(div).strip() if div else ""
+            title = strip_question_marks(title)
+            content = strip_question_marks(content)
             if content or title:
                 result["sections"].append({"title": title, "content": content})
             pending_label = None
@@ -285,6 +337,10 @@ def parse_statblock(clone: Tag) -> dict:
 
         if not label:
             continue
+
+        label = strip_question_marks(label)
+        value = strip_question_marks(value)
+
         lc = label.lower()
         if re.search(r"класс доспеха|armor class|^кд$", lc):
             result["kd"] = value;
@@ -308,17 +364,40 @@ def parse_statblock(clone: Tag) -> dict:
 
 def html_to_markdown(node: Tag) -> str:
     clone = clean_soup(node)
-    sb = parse_statblock(clone)
-    name_el = clone.select_one(".card-title, .name, h1, h2")
-    name = inline_text(name_el) if name_el else "Стат блок"
-    name = re.sub(r"\s+[A-ZА-Я0-9]{2,6}$", "", name).strip()
-    ability_cells = [sb["abilities"].get(c, {}).get("value", "—") for c in ABILITY_ORDER]
 
-    lines = [f"- {name}, {sb['creatureType']}" if sb["creatureType"] else f"- {name}", ""]
-    if sb["kd"]: lines.append(f"- **Класс Доспеха** {sb['kd']}")
-    if sb["hp"]: lines.append(f"- **Хиты** {sb['hp']}")
-    if sb["speed"]: lines.append(f"- **Скорость** {sb['speed']}")
-    if sb["kd"] or sb["hp"] or sb["speed"]: lines.append("")
+    ru_name, en_name, source = extract_name_original_source(clone)
+    if not ru_name:
+        ru_name = "Статблок"
+
+    sb = parse_statblock(clone)
+
+    ability_cells = [sb["abilities"].get(c, {}).get("value", "—")
+                     for c in ABILITY_ORDER]
+
+    title_parts = [ru_name]
+    if en_name:
+        title_parts.append(f"[{en_name}]")
+    if source:
+        title_parts.append(f"({source})")
+    first_line = "- " + " ".join(title_parts)
+
+    second_line = ""
+    if sb["creatureType"]:
+        second_line = f"- {sb['creatureType']}"
+
+    lines = [first_line]
+    if second_line:
+        lines.append(second_line)
+    lines.append("")
+
+    if sb["kd"]:
+        lines.append(f"- **Класс Доспеха** {sb['kd']}")
+    if sb["hp"]:
+        lines.append(f"- **Хиты** {sb['hp']}")
+    if sb["speed"]:
+        lines.append(f"- **Скорость** {sb['speed']}")
+    if sb["kd"] or sb["hp"] or sb["speed"]:
+        lines.append("")
 
     lines.append("| Сил | Лов | Тел | Инт | Мдр | Хар |")
     lines.append("| --- | --- | --- | --- | --- | --- |")
@@ -326,22 +405,59 @@ def html_to_markdown(node: Tag) -> str:
     lines.append("")
 
     for p in sb["params"]:
-        lines.append(f"- **{p['label']}** {p['value']}" if p["value"] else f"- **{p['label']}**")
-    if sb["params"]: lines.append("")
+        if p["value"]:
+            lines.append(f"- **{p['label']}** {p['value']}")
+        else:
+            lines.append(f"- **{p['label']}**")
+    if sb["params"]:
+        lines.append("")
 
     for sec in sb["sections"]:
-        if sec["title"]: lines.append(f"### {sec['title']}")
-        if sec["content"]: lines.append(sec["content"])
+        if sec["title"]:
+            lines.append(f"### {sec['title']}")
+        if sec["content"]:
+            lines.append(sec["content"])
         lines.append("")
 
     md = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
-    if not sb["kd"] and not sb["hp"] and not sb["speed"] and not sb["abilities"] and not sb["sections"]:
+    if (not sb["kd"] and not sb["hp"] and not sb["speed"]
+            and not sb["abilities"] and not sb["sections"]):
         md = block_to_md(clone).strip()
+        md = strip_question_marks(md)
     return md + "\n"
 
 
+def collect_bestiary_links():
+    print("Запуск браузера для сбора ссылок с бестиария...")
+    options = webdriver.ChromeOptions()
+    options.add_argument("--headless")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--no-sandbox")
+    options.add_argument(f"user-agent={HEADERS['User-Agent']}")
+    driver = webdriver.Chrome(options=options)
+    links = []
+    try:
+        driver.get(BESTIARY_URL)
+        WebDriverWait(driver, 20).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, ".card-wrapper"))
+        )
+        time.sleep(3)
+        elements = driver.find_elements(
+            By.CSS_SELECTOR, ".card-wrapper a[href*='/bestiary/']"
+        )
+        for el in elements:
+            href = el.get_attribute("href")
+            if href and href not in links:
+                links.append(href)
+    finally:
+        driver.quit()
+    print(f"Собрано ссылок: {len(links)}")
+    return links
+
+
 def discover_statblock(soup: BeautifulSoup):
-    for sel in [".card-wrapper", ".stat-block", ".statblock", '[class*="monster-stat"]']:
+    for sel in [".card-wrapper", ".stat-block", ".statblock",
+                '[class*="monster-stat"]']:
         found = soup.select(sel)
         if found:
             return found[0]
@@ -355,7 +471,7 @@ def safe_filename(name: str) -> str:
     return name[:80] or "monster"
 
 
-def archive_output(folder: str) -> str | None:
+def archive_output(folder: str):
     if not os.path.isdir(folder):
         print(f"[ZIP] Папка {folder} не найдена.")
         return None
@@ -365,7 +481,8 @@ def archive_output(folder: str) -> str | None:
         return None
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     archive_base = f"{folder}_{stamp}"
-    archive_path = shutil.make_archive(archive_base, "zip", root_dir=".", base_dir=folder)
+    archive_path = shutil.make_archive(archive_base, "zip",
+                                       root_dir=".", base_dir=folder)
     size_mb = os.path.getsize(archive_path) / (1024 * 1024)
     print(f"\n[ZIP] Архив: {archive_path} ({md_count} файлов, {size_mb:.2f} МБ)")
     if DELETE_DIR_AFTER_ZIP:
@@ -373,26 +490,18 @@ def archive_output(folder: str) -> str | None:
     return archive_path
 
 
-# ============================================================
-# ОСНОВНОЙ ПРОЦЕСС
-# ============================================================
 def main():
-    # 1. Сбор ссылок с бестиария
     links = collect_bestiary_links()
     if not links:
-        print("Не удалось собрать ссылки. Проверьте селекторы или доступность сайта.")
+        print("Не удалось собрать ссылки.")
         return
 
-    # 2. Загрузка и конвертация
     session = requests.Session()
     session.headers.update(HEADERS)
-    errors = []
-    warnings = []
+    errors, warnings = [], []
     seen_names = {}
 
     for url in tqdm(links, desc="Скачивание и конвертация"):
-        # Имя файла определим позже, после загрузки страницы,
-        # чтобы взять его из заголовка карточки. Пока — заглушка.
         try:
             resp = session.get(url, timeout=30)
             resp.raise_for_status()
@@ -402,9 +511,8 @@ def main():
             block = discover_statblock(soup)
             md = html_to_markdown(block)
 
-            # Извлекаем имя монстра из md (первая строка "- Имя, ...")
             first_line = md.split("\n", 1)[0]
-            m = re.match(r"-\s*([^,]+)", first_line)
+            m = re.match(r"-\s*([^\[]+)", first_line)
             name = m.group(1).strip() if m else "monster"
 
             base = safe_filename(name)
@@ -437,9 +545,8 @@ def main():
     if warnings:
         with open("warnings.txt", "w", encoding="utf-8") as f:
             f.write("\n".join(warnings))
-        print(f"Не распознано стат блоков: {len(warnings)} → warnings.txt")
+        print(f"Не распознано статблоков: {len(warnings)} → warnings.txt")
 
-    # 3. Архивирование
     archive_output(OUTPUT_DIR)
 
 
